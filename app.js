@@ -374,7 +374,7 @@ function renderIntake() {
   const aiActive = Boolean(state.aiProvider && state.aiProvider.active);
   return '<section class="evidentia-home">' +
     '<article class="evidentia-hero">' +
-    '<div class="hero-copy"><span class="eyebrow">Evidentia Local Node</span><h1 class="brand-word hero-brand-word">' + BRAND_WORD + '</h1><p class="hero-claim">Curso compartido.<br>Conocimiento inicial cero.</p><p class="hero-subclaim">Espacio de práctica compartido: otros alumnos pueden ver lo guardado. Usa únicamente material ficticio o autorizado para compartir. Sin datos privados de Miguel.</p>' +
+    '<div class="hero-copy"><span class="eyebrow">Evidentia Local Node</span><h1 class="brand-word hero-brand-word">' + BRAND_WORD + '</h1><p class="hero-claim">Espacio del alumno.<br>Conocimiento inicial cero.</p><p class="hero-subclaim">Espacio de práctica individual. Usa material ficticio o autorizado para el curso. Sin datos privados de Miguel.</p>' +
     '<div class="hero-actions"><button class="primary" data-focus-notes type="button">Capturar conocimiento</button><button class="secondary" data-set-view="chat" type="button">Preguntar al mirror</button><button class="secondary" data-set-view="connectors" type="button">Conectar agentes</button><button class="secondary" data-download-consent type="button">Consentimiento</button></div></div>' +
     '<div class="hero-visual" aria-label="Evidentia en funcionamiento">' +
     '<video class="hero-video" autoplay muted loop playsinline disablepictureinpicture preload="metadata" poster="./assets/evidentia/evidentia-reference-hero-poster.jpg?v=' + HERO_VIDEO_VERSION + '"><source src="./assets/evidentia/evidentia-reference-hero.mp4?v=' + HERO_VIDEO_VERSION + '" type="video/mp4"></video>' +
