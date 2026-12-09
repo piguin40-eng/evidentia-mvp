@@ -30,6 +30,17 @@ def exact_credentials(user, password):
     return hmac.compare_digest(user, server.BASIC_AUTH_USER) and hmac.compare_digest(password, server.BASIC_AUTH_PASSWORD)
 
 server.valid_credentials = exact_credentials
+# Uploaded evidence is scoped to this child, not merely the repository root.
+original_normalize_record = server.normalize_record
+def normalize_course_record(payload):
+    for item in payload.get('files', []):
+        uri = item.get('storageUri')
+        if uri:
+            candidate = (ROOT / str(uri)).resolve()
+            if not any(base.resolve() in candidate.parents for base in (DATA / 'uploads', DATA / 'derived')):
+                raise ValueError('Evidence outside this student space')
+    return original_normalize_record(payload)
+server.normalize_record = normalize_course_record
 END = datetime.fromisoformat(os.environ.get('COURSE_ACCESS_END', '2026-11-24T00:00:00+01:00'))
 if END.tzinfo is None:
     raise RuntimeError('COURSE_ACCESS_END requires a timezone.')
@@ -39,6 +50,9 @@ def parse_request(self):
     if not original_parse(self):
         return False
     path = unquote(urlsplit(self.path).path)
+    if '\\' in path or any(part in {'.', '..'} for part in path.split('/')):
+        self.send_error(403)
+        return False
     if path == '/api/healthz':
         return True
     if not self.require_auth():
