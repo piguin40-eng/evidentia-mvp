@@ -1443,7 +1443,7 @@ def course_request(self):
         self.send_error(405)
         return
     if self.command == "GET":
-        allowed = {"/", "/index.html", "/script.js", "/styles.css", "/site.webmanifest"}
+        allowed = {"/", "/login.html", "/index.html", "/script.js", "/styles.css", "/site.webmanifest"}
         target = (Path(APP_ROOT) / path.lstrip("/")).resolve()
         assets = (Path(APP_ROOT) / "assets").resolve()
         if path not in allowed and not (assets in target.parents and target.is_file()):
