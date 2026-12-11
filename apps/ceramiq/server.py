@@ -1,4 +1,6 @@
 import base64
+import contextvars
+import uuid
 import hashlib
 import hmac
 import json
@@ -21,6 +23,24 @@ from PIL import Image, ImageStat
 RAG_ROOT = os.environ.get("CERAMIQ_RAG_ROOT", "/Users/piguin/Desktop/Helix AI Office Files/" + "yoli" + "to-ceram/rag")
 KNOWLEDGE_ROOT = "/Users/piguin/.openclaw/workspace/ceramiq-mvp"
 ATLAS_RECORDS_ROOT = Path(KNOWLEDGE_ROOT) / "atlas_records"
+COURSE_ISOLATION = os.environ.get("CERAMIQ_COURSE_ISOLATION") == "1"
+COURSE_SECRET = os.environ.get("VAI_ORIGIN_SECRET", "")
+COURSE_DATA = Path(os.environ.get("CERAMIQ_COURSE_DATA_DIR", "/var/tmp/ceramiq-course")).resolve()
+COURSE_UID = contextvars.ContextVar("ceramiq_student", default=None)
+if COURSE_ISOLATION and len(COURSE_SECRET) < 32:
+    raise RuntimeError("Course isolation requires a private gateway secret (32+ characters)")
+
+def student_record_root():
+    if not COURSE_ISOLATION:
+        return ATLAS_RECORDS_ROOT
+    uid = COURSE_UID.get()
+    if not uid or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", uid):
+        raise ValueError("Missing authenticated student")
+    root = COURSE_DATA / "users" / uid
+    if root.resolve() != root:
+        raise ValueError("Invalid student directory")
+    return root
+
 RAG_PYTHON = RAG_ROOT + "/.venv/bin/python"
 RAG_QUERY = RAG_ROOT + "/scripts/query_" + "yoli" + "to_rag.py"
 STABLE_RAG_ROOT = Path(os.environ.get("CERAMIQ_STABLE_RAG_ROOT", "/Users/piguin/.openclaw/workspace/yolito-ceram-stable-rag"))
@@ -158,8 +178,9 @@ def clean_form_payload(payload):
 
 
 def write_atlas_record(file_names, photo_payloads, photo_roles, material_payload, case_description, audio_names, audio_transcripts):
-    case_id = f"CERAMIQ-ATLAS-{int(time.time())}"
-    record_dir = ATLAS_RECORDS_ROOT / case_id
+    case_id = "CERAMIQ-ATLAS-" + uuid.uuid4().hex
+    record_root = student_record_root()
+    record_dir = record_root / case_id
     photos_dir = record_dir / "photos"
     record_dir.mkdir(parents=True, exist_ok=True)
     photos_dir.mkdir(parents=True, exist_ok=True)
@@ -189,7 +210,7 @@ def write_atlas_record(file_names, photo_payloads, photo_roles, material_payload
     }
     manifest_path = record_dir / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-    log_path = ATLAS_RECORDS_ROOT / "indexed_cases.jsonl"
+    log_path = record_root / "indexed_cases.jsonl"
     with log_path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps({"case_id": case_id, "manifest": str(manifest_path), "photos": len(stored_photos)}, ensure_ascii=False) + "\n")
     return manifest
@@ -1397,6 +1418,47 @@ class CeramIQHandler(SimpleHTTPRequestHandler):
 APP_ROOT = os.environ.get("CERAMIQ_APP_ROOT", os.path.dirname(os.path.abspath(__file__)))
 APP_PORT = int(os.environ.get("PORT", os.environ.get("CERAMIQ_PORT", "8798")))
 
+# In course mode, authenticate the gateway before selecting a student namespace.
+_original_get = CeramIQHandler.do_GET
+_original_post = CeramIQHandler.do_POST
+
+def course_request(self):
+    from urllib.parse import unquote
+    path = unquote(urlparse(self.path).path)
+    if not COURSE_ISOLATION:
+        return (_original_post if self.command == "POST" else _original_get)(self)
+    if path == "/api/healthz" and self.command in {"GET", "HEAD"}:
+        body = b'{"ok":true}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD": self.wfile.write(body)
+        return
+    uid = self.headers.get("X-VAI-User-Id", "")
+    if not hmac.compare_digest(self.headers.get("X-VAI-Origin-Secret", ""), COURSE_SECRET) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", uid):
+        self.send_error(403, "Gateway and student identity required")
+        return
+    if self.command == "HEAD":
+        self.send_error(405)
+        return
+    if self.command == "GET":
+        allowed = {"/", "/index.html", "/script.js", "/styles.css", "/site.webmanifest"}
+        target = (Path(APP_ROOT) / path.lstrip("/")).resolve()
+        assets = (Path(APP_ROOT) / "assets").resolve()
+        if path not in allowed and not (assets in target.parents and target.is_file()):
+            self.send_error(403)
+            return
+    token = COURSE_UID.set(uid)
+    try:
+        return (_original_post if self.command == "POST" else _original_get)(self)
+    finally:
+        COURSE_UID.reset(token)
+
+CeramIQHandler.do_GET = course_request
+CeramIQHandler.do_POST = course_request
+if COURSE_ISOLATION:
+    CeramIQHandler.do_HEAD = course_request
 handler = partial(CeramIQHandler, directory=APP_ROOT)
 server = FastBindHTTPServer(("0.0.0.0", APP_PORT), handler)
 print(f"Serving Ceramic IQ on http://0.0.0.0:{APP_PORT}/", flush=True)
