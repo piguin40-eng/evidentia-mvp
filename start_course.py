@@ -41,7 +41,7 @@ def normalize_course_record(payload):
                 raise ValueError('Evidence outside this student space')
     return original_normalize_record(payload)
 server.normalize_record = normalize_course_record
-END = datetime.fromisoformat(os.environ.get('COURSE_ACCESS_END', '2026-11-24T00:00:00+01:00'))
+END = datetime.fromisoformat(os.environ['COURSE_ACCESS_END'])
 if END.tzinfo is None:
     raise RuntimeError('COURSE_ACCESS_END requires a timezone.')
 original_parse = server.Handler.parse_request

@@ -55,6 +55,10 @@ class Child:
 
 children = {}
 children_lock = threading.Lock()
+children_changed = threading.Condition(children_lock)
+waiting = 0
+MAX_WAITING = 16
+QUEUE_TIMEOUT = 20
 
 
 def free_port():
@@ -107,20 +111,38 @@ def ensure_running(child):
 
 def acquire(uid):
     """Devuelve la instancia del alumno (arrancandola si hace falta) o None si no hay hueco."""
-    with children_lock:
-        child = children.get(uid)
-        if not child:
-            # Cada entrada reserva plaza, incluso durante el arranque.
-            if len(children) >= MAX_PROCS:
+    global waiting
+    deadline = time.monotonic() + QUEUE_TIMEOUT
+    queued = False
+    with children_changed:
+        try:
+            while True:
+                child = children.get(uid)
+                if child:
+                    break
+                if len(children) < MAX_PROCS:
+                    child = Child(uid)
+                    children[uid] = child
+                    break
                 idle = sorted((c for c in children.values() if c.active == 0), key=lambda c: c.last)
-                if not idle:
+                if idle:
+                    stop(idle[0])
+                    children.pop(idle[0].uid, None)
+                    continue
+                if not queued:
+                    if waiting >= MAX_WAITING:
+                        return None
+                    waiting += 1
+                    queued = True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     return None
-                stop(idle[0])
-                children.pop(idle[0].uid, None)
-            child = Child(uid)
-            children[uid] = child
-        child.active += 1
-        child.last = time.time()
+                children_changed.wait(remaining)
+            child.active += 1
+            child.last = time.time()
+        finally:
+            if queued:
+                waiting -= 1
     if not ensure_running(child):
         release(child)
         return False
@@ -128,9 +150,10 @@ def acquire(uid):
 
 
 def release(child):
-    with children_lock:
+    with children_changed:
         child.active -= 1
         child.last = time.time()
+        children_changed.notify_all()
 
 
 def reaper():
