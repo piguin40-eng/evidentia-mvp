@@ -10,6 +10,8 @@ loop can run on Miguel's Mac without dependency setup.
 from __future__ import annotations
 
 import hashlib
+from grounded_chat import rank_content, extractive_answer
+import budgeted_ai
 import hmac
 import json
 import mimetypes
@@ -682,26 +684,14 @@ def rebuild_runtime_vector_index() -> dict:
 
 
 def ai_status() -> dict:
-    client_ai = client_ai_status()
-    if client_ai.get("active"):
-        return {
-            "provider": client_ai.get("provider"),
-            "active": True,
-            "model": client_ai.get("model"),
-            "mode": client_ai.get("mode"),
-            "tenant": client_ai.get("tenantName"),
-            "privacyMode": client_ai.get("privacyMode"),
-            "monthlyBudget": client_ai.get("monthlyBudget"),
-            "message": "IA del comprador activa; proveedor configurado en servidor",
-        }
-    api_key = os.getenv("OPENAI_API_KEY", "").strip()
-    return {
-        "provider": "openai",
-        "active": bool(api_key and OPENAI_CHAT_ENABLED),
-        "model": OPENAI_MODEL if api_key and OPENAI_CHAT_ENABLED else None,
-        "mode": "openai" if api_key and OPENAI_CHAT_ENABLED else "rag-local",
-        "message": "OpenAI activo" if api_key and OPENAI_CHAT_ENABLED else "Chat RAG local activo; sintesis externa desactivada por defecto",
-    }
+    config = load_client_ai_config(include_secret=True)
+    key = os.getenv("OPENAI_API_KEY", "").strip() or str(config.get("apiKey") or "").strip()
+    active = bool(OPENAI_CHAT_ENABLED and key)
+    return {"provider": "openai", "active": active,
+            "model": budgeted_ai.MODEL if active else None,
+            "mode": "openai" if active else "rag-local",
+            "budget": budgeted_ai.status(DATA_DIR / "ai-budget.sqlite"),
+            "message": "IA con fuentes y límite mensual activo" if active else "IA generativa no activa"}
 
 
 def default_client_ai_config() -> dict:
@@ -1169,65 +1159,12 @@ def chat_proof(chunks: list[dict], sources: list[dict], question: str = "") -> d
     }
 
 
-def openai_synthesize(question: str, chunks: list[dict]) -> str | None:
-    client_ai = load_client_ai_config(include_secret=True)
-    client_ai_active = bool(
-        client_ai.get("externalAiEnabled")
-        and client_ai.get("provider") == "openai"
-        and client_ai.get("apiKey")
-    )
-    if client_ai_active:
-        api_key = str(client_ai.get("apiKey") or "").strip()
-        model = str(client_ai.get("model") or OPENAI_MODEL).strip()
-    else:
-        api_key = os.getenv("OPENAI_API_KEY", "").strip()
-        model = OPENAI_MODEL
-    if not ((OPENAI_CHAT_ENABLED or client_ai_active) and api_key and chunks):
+def openai_synthesize(question: str, chunks: list[dict], history=None) -> str | None:
+    if not OPENAI_CHAT_ENABLED:
         return None
-
-    context = "\n\n".join(
-        f"FUENTE {index + 1} | {chunk['metadata'].get('patient_code', 'registro')} | {chunk['metadata'].get('source_name', 'fuente')}\n{chunk['text']}"
-        for index, chunk in enumerate(chunks[:8])
-    )
-    payload = {
-        "model": model,
-        "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "Eres el chat interno de Evidentia: un espejo del conocimiento guardado por una persona, equipo, centro u organizacion. "
-                    "Si el tema es dental, responde como especialista en conocimiento dental apoyado en esa memoria, pero no adoptes ni menciones nombres de agentes internos o verticales. "
-                    "Usa el contexto recuperado primero como memoria interna; si el contexto no alcanza, explica el hueco y aporta solo orientacion general claramente marcada como no verificada por la memoria. "
-                    "Responde como un chat natural: directo, breve y centrado solo en la pregunta. "
-                    "No pegues fragmentos largos del RAG ni conviertas la respuesta en una lista de chunks. "
-                    "No inventes datos, relaciones ni conclusiones. Si la evidencia es insuficiente, dilo con claridad como hueco util y pide mejor fuente. "
-                    "No diagnostiques, prescribas ni tomes decisiones clinicas, legales o finales. "
-                    "Menciona las fuentes solo de forma ligera cuando ayude a verificar la respuesta."
-                ),
-            },
-            {
-                "role": "user",
-                "content": f"Pregunta: {question}\n\nContexto recuperado desde Chroma:\n{context}",
-            },
-        ],
-        "temperature": 0.2,
-    }
-    req = urlrequest.Request(
-        "https://api.openai.com/v1/chat/completions",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
-    try:
-        with urlrequest.urlopen(req, timeout=45) as response:
-            data = json.loads(response.read().decode("utf-8"))
-        return data["choices"][0]["message"]["content"].strip()
-    except Exception as exc:
-        print(f"OpenAI synthesis unavailable; using local RAG answer: {exc}")
-        return None
+    config = load_client_ai_config(include_secret=True)
+    key = os.getenv("OPENAI_API_KEY", "").strip() or str(config.get("apiKey") or "").strip()
+    return budgeted_ai.synthesize(question, chunks, history, key, DATA_DIR / "ai-budget.sqlite")
 
 
 CHAT_STOP_WORDS = {
@@ -1690,16 +1627,21 @@ def compact_vector_rag_chunks(question: str, limit: int = 6) -> list[dict]:
     return chunks
 
 
-def query_rag(question: str, n_results: int = 6) -> dict:
+def query_rag(question: str, n_results: int = 6, history=None) -> dict:
     question = question.strip()
     if not question:
         return {"answer": "Haz una pregunta sobre el conocimiento guardado.", "sources": [], "chunks": [], "proof": chat_proof([], [], question)}
-    lexical_chunks = lexical_rag_chunks(question, limit=n_results)
+    retrieval_question = question
+    previous = budgeted_ai.history_messages(history)
+    previous_user = next((m["content"] for m in reversed(previous) if m["role"] == "user"), "")
+    if previous_user and len(chat_terms(question)) < 3:
+        retrieval_question = previous_user[-1000:] + " " + question
+    lexical_chunks = lexical_rag_chunks(retrieval_question, limit=max(48, n_results * 8))
     chunks = list(lexical_chunks)
     seen_chunk_ids = {chunk["id"] for chunk in chunks}
     record_ids = []
     vector_error = None
-    for chunk in compact_vector_rag_chunks(question, limit=n_results):
+    for chunk in compact_vector_rag_chunks(retrieval_question, limit=n_results):
         if chunk["id"] in seen_chunk_ids:
             continue
         chunks.append(chunk)
@@ -1708,7 +1650,7 @@ def query_rag(question: str, n_results: int = 6) -> dict:
         if not ENABLE_CHROMA:
             raise RuntimeError("Chroma disabled; compact vector retrieval used.")
         collection = get_chroma_collection()
-        result = collection.query(query_texts=[question], n_results=n_results)
+        result = collection.query(query_texts=[retrieval_question], n_results=n_results)
         ids = result.get("ids", [[]])[0]
         docs = result.get("documents", [[]])[0]
         metadatas = result.get("metadatas", [[]])[0]
@@ -1729,6 +1671,8 @@ def query_rag(question: str, n_results: int = 6) -> dict:
             seen_chunk_ids.add(chunk_id)
     except Exception as exc:
         vector_error = str(exc)
+    chunks = rank_content(retrieval_question, chunks, chat_terms(retrieval_question), limit=n_results)
+    record_ids = []
     for chunk in chunks:
         record_id = chunk.get("metadata", {}).get("record_id")
         if record_id and record_id not in record_ids:
@@ -1747,8 +1691,13 @@ def query_rag(question: str, n_results: int = 6) -> dict:
         }
 
     proof = chat_proof(chunks, sources, question)
-    local_answer = sellable_local_answer_guardrails(question, local_chat_synthesize(question, chunks), chunks)
-    synthesized = openai_synthesize(question, chunks)
+    local_answer = extractive_answer(question, chunks, chat_terms(question))
+    try:
+        synthesized = openai_synthesize(question, chunks, history)
+    except budgeted_ai.BudgetExceeded:
+        return {"answer": "Se ha alcanzado el límite mensual de IA de 5 €. No he enviado esta consulta al modelo. El acceso a tus documentos sigue disponible.", "sources": [], "chunks": [], "ai": ai_status(), "errorCode": "monthly_budget_exhausted"}
+    except budgeted_ai.ProviderUnavailable:
+        return {"answer": "No he podido obtener la respuesta del modelo de IA. Tus documentos siguen guardados. Vuelve a intentarlo; no voy a sustituir la respuesta por una frase prefabricada.", "sources": [], "chunks": [], "ai": ai_status(), "errorCode": "ai_unavailable"}
     if synthesized:
         answer = synthesized
     else:
@@ -1947,7 +1896,7 @@ def records_by_ids(record_ids: list[str]) -> list[dict]:
 
 
 def lexical_rag_chunks(question: str, limit: int = 6) -> list[dict]:
-    terms = [term.lower() for term in re.findall(r"[\wÀ-ÿ.*+-]+", question, flags=re.UNICODE) if len(term) >= 4]
+    terms = chat_terms(question)
     if not terms:
         return []
     fts_query = " OR ".join(f'"{term.replace(chr(34), chr(34) + chr(34))}"' for term in terms[:12])
@@ -2390,7 +2339,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             try:
                 payload = self.read_json()
-                self.write_json(query_rag(str(payload.get("question") or "")))
+                self.write_json(query_rag(str(payload.get("question") or ""), history=payload.get("history")))
             except Exception as exc:
                 self.write_json({"error": str(exc)}, status=400)
             return

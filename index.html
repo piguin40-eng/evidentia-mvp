@@ -179,11 +179,11 @@
     </footer>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
-    <script src="./app.js?v=20260908-evidentia-knowledge-chat"></script>
+    <script src="./app.js?v=20261212-grounded-chat"></script>
     <script>
       if ("serviceWorker" in navigator) {
         window.addEventListener("load", function () {
-          navigator.serviceWorker.register("./sw.js?v=20260908-evidentia-knowledge-chat")
+          navigator.serviceWorker.register("./sw.js?v=20261212-grounded-chat")
             .then(function (registration) { registration.update().catch(function () {}); })
             .catch(function () {});
         });

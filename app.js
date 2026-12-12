@@ -729,7 +729,7 @@ function renderChat() {
   return '<section class="card chat-shell">' +
     '<div class="section-head"><div><span class="eyebrow">Mirror chat</span><h1>Pregunta al mirror</h1></div><span class="score">' + state.records.length + ' registros</span></div>' +
     '<div class="chat-layout">' +
-    '<div class="chat-thread" id="knowledgeChatThread">' + state.chatMessages.map(chatBubble).join("") + '</div>' +
+    '<div class="chat-thread" id="knowledgeChatThread">' + state.chatMessages.map(chatBubble).join("") + (state.chatPending ? '<p role="status">Consultando tus fuentes…</p>' : '') + '</div>' +
     '<aside class="chat-prompts">' + localPanel + '<h3>Preguntas utiles</h3>' +
     chatPrompt("Que casos tuvieron buen resultado?") +
     chatPrompt("Que fracasos o problemas he registrado?") +
@@ -1235,13 +1235,17 @@ function chatBubble(message) {
 
 async function submitKnowledgeChat(event) {
   event.preventDefault();
+  if (state.chatPending) return;
   const input = document.querySelector("#knowledgeChatInput");
   const question = input.value.trim();
   if (!question) return;
   input.value = "";
   state.chatMessages.push({ role: "user", text: question, sources: [] });
   render();
+  state.chatPending = true;
+  render();
   const answer = await answerFromKnowledgeMap(question);
+  state.chatPending = false;
   state.chatMessages.push(answer);
   state.agentLog.unshift("Chat consulto el mapa: " + question);
   render();
@@ -1252,62 +1256,25 @@ async function submitKnowledgeChat(event) {
 }
 
 async function answerFromKnowledgeMap(question) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 65000);
   try {
     const response = await fetch("/api/chat", {
-      method: "POST",
+      method: "POST", signal: controller.signal,
       headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({ question })
+      body: JSON.stringify({ question, history: state.chatMessages.slice(0, -1).slice(-6).map(m => ({role: m.role, text: m.text})) })
     });
-    if (response.ok) {
-      const payload = await response.json();
-      if (payload.answer) {
-        state.apiOnline = true;
-        return {
-          role: "assistant",
-          text: payload.answer,
-          sources: payload.sources || []
-        };
-      }
-    }
-  } catch {
+    if (!response.ok || response.redirected) throw new Error("Consulta no confirmada");
+    const payload = await response.json();
+    if (typeof payload.answer !== "string" || !payload.answer.trim()) throw new Error("Respuesta vacía");
+    state.apiOnline = true;
+    return { role: "assistant", text: payload.answer, sources: Array.isArray(payload.sources) ? payload.sources : [] };
+  } catch (error) {
     state.apiOnline = false;
-  }
-
-  if (!state.records.length) {
-    return {
-      role: "assistant",
-      text: "Todavia no hay conocimiento guardado. Primero mete una transcripcion, fotos, PDF, videos o notas; despues podre buscar en ese mapa.",
-      sources: []
-    };
-  }
-
-  const matches = rankedKnowledgeMatches(question).slice(0, 5);
-  if (!matches.length) {
-    return {
-      role: "assistant",
-      text: "No encuentro nada claro en el mapa con esa pregunta. Prueba con terminos que hayas usado al guardar el caso, como area, tratamiento, resultado, protocolo, material, problema o nombre interno.",
-      sources: []
-    };
-  }
-
-  const best = matches[0].record;
-  const sourceLines = matches.slice(0, 3).map((match, index) => {
-    const record = match.record;
-    const labels = record.entities.slice(0, 4).map((entity) => entity.label).join(", ") || "sin entidades marcadas";
-    return (index + 1) + ". " + record.patientCode + " · " + record.domain + " · " + labels;
-  });
-  const answerText = [
-    "He encontrado " + matches.length + " coincidencia" + (matches.length === 1 ? "" : "s") + " en tu mapa.",
-    "",
-    "La fuente mas cercana es " + best.patientCode + ": " + best.notes.slice(0, 360) + (best.notes.length > 360 ? "..." : ""),
-    "",
-    "Fuentes usadas:",
-    sourceLines.join("\n"),
-    "",
-    "Confianza: " + confidenceLabel(matches[0].score) + ". Es recuperacion sobre conocimiento guardado; no es una conclusion nueva ni sustituye criterio humano."
-  ].join("\n");
-
-  return { role: "assistant", text: answerText, sources: matches.map((match) => match.record) };
+    return { role: "assistant", text: controller.signal.aborted
+      ? "La consulta ha superado 65 segundos. No se ha recibido una respuesta; vuelve a intentarlo."
+      : "No se pudo completar la consulta. Comprueba la conexión o vuelve a iniciar sesión. No se ha generado una respuesta alternativa.", sources: [] };
+  } finally { clearTimeout(timeout); }
 }
 
 function rankedKnowledgeMatches(question) {
